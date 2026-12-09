@@ -540,7 +540,7 @@ def _ff_page_data(day):
         n_rev = sum(1 for v in out.values() if v["revision"])
         print(f"[Calendar] FF page: {n_act} actuals, {n_rev} revisions (week of {monday})")
     except Exception as e:
-        print(f"[Calendar] FF page unavailable ({e}) — keeping 'View data' links, no revisions")
+        print(f"[Calendar] FF page unavailable ({e}) — actual/revisions from FXStreet when matched")
     _FF_PAGE_CACHE[monday] = out
     return out
 
@@ -711,7 +711,9 @@ def _parse_ff_json(data, target_dates):
             # set USA mappato) → altrimenti resta il link "Vedi dato"
             if actual_overdue:
                 _fa = page.get("actual") \
-                      or _fred_actual_for(raw_title, currency, event_dt_rome, now_rome)
+                      or _fred_actual_for(raw_title, currency, event_dt_rome, now_rome) \
+                      or _fxs_actual_for(currency, event_dt, event.get("forecast") or "",
+                                         event.get("previous") or "", target_dates)
                 if _fa:
                     actual_raw, actual_overdue = _fa, False
 
@@ -719,6 +721,11 @@ def _parse_ff_json(data, target_dates):
             # la revisione si mostra sotto (è un'informazione a sé, non va nascosta).
             previous_raw = event.get("previous", "") or ""
             revision = page.get("revision", "")
+            # Fallback FXStreet SOLO se la pagina FF non ha dato nulla per l'evento (pagina
+            # bloccata): se FF funziona resta l'unica fonte delle revisioni, come prima.
+            if not revision and not page.get("actual") and event_dt_rome < now_rome:
+                revision = _fxs_revision_for(currency, event_dt, event.get("forecast") or "",
+                                             previous_raw, target_dates) or ""
             if revision and revision.strip() == previous_raw.strip():
                 revision = ""
 
@@ -772,13 +779,17 @@ def _fxs_fmt(v, unit):
     return f"{v:.1f}{unit or ''}"
 
 
-def _fxstreet_extra_events(target_dates):
-    """Eventi di _FXSTREET_EXTRA_EVENTS nella finestra. Qualunque errore → [] (l'evento
-    semplicemente non compare, il resto del calendario è intatto)."""
-    if not target_dates or not _FXSTREET_EXTRA_EVENTS:
-        return []
+_FXS_WINDOW_CACHE = {}
+
+
+def _fxs_window(target_dates):
+    """Eventi FXStreet della finestra (giorni target ±1), UNA richiesta per run condivisa da
+    eventi supplementari e fallback degli actual. Errore → None (memorizzato: niente retry)."""
     start = min(target_dates) - timedelta(days=1)
     end = max(target_dates) + timedelta(days=1)
+    if (start, end) in _FXS_WINDOW_CACHE:
+        return _FXS_WINDOW_CACHE[(start, end)]
+    data = None
     try:
         r = requests.get(
             f"https://calendar-api.fxstreet.com/en/api/v1/eventDates/{start}T00:00:00Z/{end}T23:59:59Z",
@@ -790,7 +801,105 @@ def _fxstreet_extra_events(target_dates):
         r.raise_for_status()
         data = r.json()
     except Exception as e:
-        print(f"[Calendar] FXStreet extra events unavailable ({e})")
+        print(f"[Calendar] FXStreet unavailable ({e})")
+    _FXS_WINDOW_CACHE[(start, end)] = data
+    return data
+
+
+# ── Fallback ACTUAL da FXStreet ─────────────────────────────────────────────────────────
+# 09/12/2026: la pagina calendario di Forex Factory (fonte degli actual) risponde con la
+# verifica anti-bot di Cloudflare ("Just a moment...", 403) → mancava l'actual della RBNZ.
+# FXStreet usa NOMI diversi da FF ("Consumer Price Index (MoM)" vs "CPI m/m"), quindi niente
+# abbinamento per nome: si accetta solo se c'è ESATTAMENTE UN evento FXStreet con stessa
+# valuta, stesso orario al minuto e stessi forecast E previous (numerici, alla precisione
+# mostrata da FF). Ambiguo o non verificabile → nessun actual ("View data"), mai uno sbagliato.
+_FF_NUM = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*([%KMBT]?)\s*$")
+
+
+def _ff_num(s):
+    """'3.00%' → (3.0, 2, '%'); '192K' → (192.0, 0, 'K'); non numerico → None."""
+    m = _FF_NUM.match(s or "")
+    if not m:
+        return None
+    num = m.group(1)
+    return float(num), (len(num.split(".")[1]) if "." in num else 0), m.group(2)
+
+
+def _fxs_matches(ff_str, fxs_val):
+    ff = _ff_num(ff_str)
+    if ff is None or fxs_val is None:
+        return False
+    try:
+        return round(float(fxs_val), ff[1]) == round(ff[0], ff[1])
+    except (TypeError, ValueError):
+        return False
+
+
+def _fxs_match(currency, event_dt, forecast, previous, target_dates):
+    """L'UNICO evento FXStreet già pubblicato che corrisponde all'evento FF (regole sopra),
+    con le precisioni FF per formattare; altrimenti None."""
+    fc, pv = _ff_num(forecast), _ff_num(previous)
+    if fc is None or pv is None:          # senza forecast E previous non si può verificare
+        return None
+    data = _fxs_window(target_dates) or []
+    ts = int(event_dt.timestamp()) // 60
+    cands = []
+    for e in data:
+        if e.get("currencyCode") != currency or e.get("actual") is None:
+            continue
+        try:
+            t = datetime.fromisoformat(e["dateUtc"].replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if int(t.timestamp()) // 60 != ts:
+            continue
+        if _fxs_matches(forecast, e.get("consensus")) and _fxs_matches(previous, e.get("previous")):
+            cands.append(e)
+    if len(cands) != 1:
+        return None
+    return cands[0], max(pv[1], fc[1]), pv[2]
+
+
+def _fxs_fmt_like_ff(v, dec, suffix):
+    try:
+        return f"{float(v):.{dec}f}{suffix}"
+    except (TypeError, ValueError):
+        return None
+
+
+def _fxs_actual_for(currency, event_dt, forecast, previous, target_dates):
+    """Actual da FXStreet per un evento FF, formattato come FF; altrimenti None."""
+    m = _fxs_match(currency, event_dt, forecast, previous, target_dates)
+    if not m:
+        return None
+    val = _fxs_fmt_like_ff(m[0]["actual"], m[1], m[2])
+    if val:
+        print(f"[Calendar] actual da FXStreet: {currency} {m[0].get('name')} = {val}")
+    return val
+
+
+def _fxs_revision_for(currency, event_dt, forecast, previous, target_dates):
+    """Revisione del previous da FXStreet (campo 'revised' = valore rivisto, 'previous' =
+    quello pubblicato all'epoca: stessa semantica di FF, verificata il 23/09/2026).
+    Formattata con la precisione del previous FF; None se assente o uguale al previous."""
+    m = _fxs_match(currency, event_dt, forecast, previous, target_dates)
+    if not m or m[0].get("revised") is None:
+        return None
+    _, dec, suffix = _ff_num(previous)
+    val = _fxs_fmt_like_ff(m[0]["revised"], dec, suffix)
+    if not val or val == previous.strip():
+        return None
+    print(f"[Calendar] revisione da FXStreet: {currency} {m[0].get('name')} {previous} → {val}")
+    return val
+
+
+def _fxstreet_extra_events(target_dates):
+    """Eventi di _FXSTREET_EXTRA_EVENTS nella finestra. Qualunque errore → [] (l'evento
+    semplicemente non compare, il resto del calendario è intatto)."""
+    if not target_dates or not _FXSTREET_EXTRA_EVENTS:
+        return []
+    data = _fxs_window(target_dates)
+    if data is None:
         return []
 
     now_rome, out = datetime.now(ROME_TZ), []
