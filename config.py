@@ -138,6 +138,14 @@ TREASURY_SERIES = {
     "30Y Yield": "DGS30",
 }
 
+# Grafico della curva (Treasury par yield constant-maturity, stessa fonte FRED/chiave):
+# 11 scadenze, oggi vs 1 mese fa vs 1 anno fa. Valore = anni alla scadenza (asse X).
+YIELD_CURVE_SERIES = {
+    "1M": ("DGS1MO", 1 / 12), "3M": ("DGS3MO", 0.25), "6M": ("DGS6MO", 0.5),
+    "1Y": ("DGS1", 1), "2Y": ("DGS2", 2), "3Y": ("DGS3", 3), "5Y": ("DGS5", 5),
+    "7Y": ("DGS7", 7), "10Y": ("DGS10", 10), "20Y": ("DGS20", 20), "30Y": ("DGS30", 30),
+}
+
 # Curve signals: 2s10s e 3m10y sono calcolati in market_data come differenza dei yield
 # della curva già mostrati (DGS10-DGS2, DGS10-DGS3MO) per consistenza aritmetica —
 # NON da serie FRED separate (T10Y2Y/T10Y3M) che hanno timing diverso.

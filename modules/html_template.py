@@ -446,6 +446,125 @@ def render_crypto(crypto_data, analyses=None):
 # INDICI USA + FUTURES + TREASURY
 # ─────────────────────────────────────────────────────────────
 
+_CURVE_STYLE = {   # chiave → (etichetta, colore)
+    "current": ("Current", "#4f8ef7"),
+    "1m":      ("1 month ago", "#00d09c"),
+    "1y":      ("1 year ago", "#f5a623"),
+}
+
+
+def render_yield_curve(curve):
+    """Grafico SVG inline della curva Treasury (oggi / 1M / 1Y) + tabella valori e variazioni.
+    Asse X in radice quadrata degli anni: stessa forma del grafico lineare, ma la parte breve
+    (1M-2Y, 6 punti su 11) resta leggibile invece di schiacciarsi in pochi pixel."""
+    if not curve or not curve.get("curves", {}).get("current"):
+        return ""
+    import math
+    tenors, curves = curve["tenors"], curve["curves"]
+    W, H, L, R, T, B = 900, 300, 48, 20, 16, 34
+    xmax = math.sqrt(max(tenors.values()))
+    xs = {k: L + (math.sqrt(y) / xmax) * (W - L - R) for k, y in tenors.items()}
+    allv = [v for c in curves.values() for v in c["values"].values()]
+    lo, hi = math.floor(min(allv) * 5) / 5 - 0.1, math.ceil(max(allv) * 5) / 5 + 0.1
+    ys = lambda v: T + (hi - v) / (hi - lo) * (H - T - B)
+
+    step = 0.2 if hi - lo <= 2.4 else 0.5
+    grid, v = "", math.ceil(lo / step) * step
+    while v <= hi + 1e-9:
+        grid += (f'<line x1="{L}" x2="{W-R}" y1="{ys(v):.1f}" y2="{ys(v):.1f}" class="yc-grid"/>'
+                 f'<text x="{L-6}" y="{ys(v)+3:.1f}" class="yc-ax" text-anchor="end">{v:.1f}%</text>')
+        v += step
+    for k, x in xs.items():
+        grid += (f'<line x1="{x:.1f}" x2="{x:.1f}" y1="{T}" y2="{H-B}" class="yc-grid yc-vgrid"/>'
+                 f'<text x="{x:.1f}" y="{H-B+16}" class="yc-ax" text-anchor="middle">{k}</text>')
+
+    lines, legend = "", ""
+    for key in ("1y", "1m", "current"):          # la curva di oggi disegnata sopra
+        c = curves.get(key)
+        if not c:
+            continue
+        name, col = _CURVE_STYLE[key]
+        pts = [(xs[k], ys(val), k, val) for k, val in c["values"].items()]
+        lines += (f'<polyline points="{" ".join(f"{x:.1f},{y:.1f}" for x, y, _, _ in pts)}" '
+                  f'fill="none" stroke="{col}" stroke-width="{2.2 if key == "current" else 1.6}"/>')
+        lines += "".join(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="3.2" fill="#141720" stroke="{col}" '
+                         f'stroke-width="1.6"/>' for x, y, _, _ in pts)
+    for key in ("current", "1m", "1y"):
+        if key in curves:
+            name, col = _CURVE_STYLE[key]
+            legend += (f'<span class="yc-leg"><i style="background:{col}"></i>{name} '
+                       f'<span class="yc-date">({curves[key]["date"]})</span></span>')
+
+    # Hover per scadenza (solo CSS, niente JS): una colonna trasparente larga fino a metà
+    # strada dalle scadenze vicine → linea verticale + riquadro con i valori delle 3 curve.
+    # Disegnata per ULTIMA, così sta sopra linee e punti e riceve sempre il mouse.
+    order = sorted(xs, key=xs.get)
+    hover = ""
+    for i, k in enumerate(order):
+        x = xs[k]
+        x0 = L if i == 0 else (xs[order[i - 1]] + x) / 2
+        x1 = W - R if i == len(order) - 1 else (x + xs[order[i + 1]]) / 2
+        rows_t = [(n, c, curves[key]["values"][k]) for key in ("current", "1m", "1y")
+                  if key in curves for n, c in [_CURVE_STYLE[key]]]
+        tw, th = 168, 24 + 17 * len(rows_t)
+        tx = x + 10 if x + 10 + tw <= W - R else x - 10 - tw
+        tip = (f'<rect x="{tx:.1f}" y="{T}" width="{tw}" height="{th}" rx="5" class="yc-tipbox"/>'
+               f'<text x="{tx+10:.1f}" y="{T+17}" class="yc-tiphead">{k}</text>')
+        for j, (n, c, val) in enumerate(rows_t):
+            ty = T + 17 + 17 * (j + 1)
+            tip += (f'<circle cx="{tx+14:.1f}" cy="{ty-4:.1f}" r="4" fill="{c}"/>'
+                    f'<text x="{tx+24:.1f}" y="{ty:.1f}" class="yc-tiptxt">{n}</text>'
+                    f'<text x="{tx+tw-10:.1f}" y="{ty:.1f}" class="yc-tipval" text-anchor="end">{val:.2f}%</text>')
+        hover += (f'<g class="yc-hover"><rect x="{x0:.1f}" y="{T}" width="{x1-x0:.1f}" height="{H-T-B}" '
+                  f'fill="transparent"/><g class="yc-tip"><line x1="{x:.1f}" x2="{x:.1f}" y1="{T}" '
+                  f'y2="{H-B}" class="yc-cross"/>{tip}</g></g>')
+
+    svg = (f'<svg viewBox="0 0 {W} {H}" class="yc-svg" role="img" '
+           f'aria-label="US Treasury yield curve">{grid}{lines}{hover}</svg>')
+
+    # Tabella: livelli + variazione a 1 mese in bp. Colori come TUTTI gli altri dati del
+    # report (verde = sale, rosso = scende): l'effetto sugli asset lo interpreta l'utente.
+    # Niente Δ a 1 anno (scelta utente 11/12/2026): su 12 mesi pesano ciclo di policy e premio
+    # a termine; il Δ a 1 mese legge meglio il riprezzamento delle aspettative sulla Fed.
+    keys = list(tenors)
+    head = "".join(f"<th>{k}</th>" for k in keys)
+    rows = ""
+    for key in ("current", "1m", "1y"):
+        if key in curves:
+            name, col = _CURVE_STYLE[key]
+            cells = "".join(f"<td>{curves[key]['values'][k]:.2f}%</td>" for k in keys)
+            rows += f'<tr><td class="yc-rl"><i style="background:{col}"></i>{name}</td>{cells}</tr>'
+    for key, lab in (("1m", "Δ vs 1M"),):
+        d = curve.get("deltas", {}).get(key)
+        if d:
+            cells = "".join(f'<td class="{"positive" if d[k] > 0 else "negative" if d[k] < 0 else ""}">'
+                            f'{d[k]:+d}bp</td>' for k in keys)
+            rows += f'<tr class="yc-delta"><td class="yc-rl">{lab}</td>{cells}</tr>'
+
+    reg = curve.get("regimes", {})
+    reg_html = (f'<div class="yc-regime">Curve move over 1 month (2Y vs 10Y) — '
+                f'<strong>{reg["1m"]}</strong></div>') if reg.get("1m") else ""
+
+    note = ("<strong>How to read:</strong> each line is the US Treasury par yield curve (constant-maturity, "
+            "official end-of-day data via FRED) on that date. The distance between lines shows how rates "
+            "moved across maturities. <em>Steepening/flattening</em> = the 10Y−2Y spread widened/narrowed; "
+            "<em>bull/bear</em> = yields fell/rose on average; <em>twist</em> = the two ends moved in "
+            "opposite directions. Horizontal axis uses a square-root time scale so the short end stays "
+            "readable. Δ vs 1M in basis points (green = yield higher, red = yield lower): the 1-month "
+            "change mostly reflects repricing of Fed expectations — cleanest up to the 2Y, while the "
+            "long end also carries term-premium moves. The 1-year-ago curve is shown for level context.")
+    return f"""
+    <div class="subsection">
+        <h3 class="subsection-title">US Treasury Yield Curve — today vs 1 month vs 1 year ago</h3>
+        <div class="yc-legend">{legend}</div>
+        <div class="yc-wrap">{svg}</div>
+        {reg_html}
+        <div class="yc-table-wrap"><table class="yc-table"><thead><tr><th></th>{head}</tr></thead>
+        <tbody>{rows}</tbody></table></div>
+        <div class="pc-note" style="margin-top:10px">{note}</div>
+    </div>"""
+
+
 def render_indices(indices, futures, yields, analysis_text="", rate_exp=None):
     analysis_html = f'<div class="analysis-box"><p>{analysis_text}</p></div>' if analysis_text else ""
 
@@ -601,6 +720,7 @@ def render_indices(indices, futures, yields, analysis_text="", rate_exp=None):
         <h3 class="subsection-title">Pre-Market Futures</h3>
         {fut_html}
     </div>
+    {render_yield_curve(yields.get("_curve"))}
     <div class="subsection">
         <h3 class="subsection-title">Treasury Yields (US) — FRED / Federal Reserve</h3>
         {yld_html}
@@ -1211,6 +1331,28 @@ body{{background:var(--bg);color:var(--text);font-family:'SF Mono','Fira Code',C
 .asset-extra strong{{color:var(--text2)}}
 
 /* YIELDS */
+.yc-legend{{display:flex;flex-wrap:wrap;gap:16px;font-size:11px;color:var(--text2);margin-bottom:6px}}
+.yc-leg i,.yc-rl i{{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px;vertical-align:-1px}}
+.yc-date{{color:var(--text3)}}
+.yc-wrap{{background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:8px}}
+.yc-svg{{width:100%;height:auto;display:block}}
+.yc-grid{{stroke:var(--border);stroke-width:1}}
+.yc-vgrid{{stroke-dasharray:2 4}}
+.yc-ax{{fill:var(--text3);font-size:11px;font-family:inherit}}
+.yc-hover .yc-tip{{opacity:0;pointer-events:none;transition:opacity .08s}}
+.yc-hover:hover .yc-tip{{opacity:1}}
+.yc-cross{{stroke:var(--text3);stroke-width:1;stroke-dasharray:3 3}}
+.yc-tipbox{{fill:#0d0f14;stroke:var(--border);stroke-width:1}}
+.yc-tiphead{{fill:var(--text);font-size:12px;font-weight:700;font-family:inherit}}
+.yc-tiptxt{{fill:var(--text2);font-size:11px;font-family:inherit}}
+.yc-tipval{{fill:var(--text);font-size:11px;font-weight:700;font-family:inherit}}
+.yc-regime{{margin:8px 0 6px;font-size:12px;color:var(--text2)}}
+.yc-table-wrap{{overflow-x:auto}}
+.yc-table{{width:100%;border-collapse:collapse;font-size:12px;margin-top:4px}}
+.yc-table th{{color:var(--text3);font-weight:400;text-align:right;padding:4px 6px;border-bottom:1px solid var(--border)}}
+.yc-table td{{text-align:right;padding:4px 6px;border-bottom:1px solid var(--bg3);white-space:nowrap}}
+.yc-table td.yc-rl{{text-align:left;color:var(--text2)}}
+.yc-table tr.yc-delta td{{font-size:11px}}
 .yields-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px}}
 .yield-card{{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;text-align:center}}
 .spread-card{{border:1px solid var(--acc2)}}

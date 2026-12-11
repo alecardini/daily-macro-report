@@ -10,7 +10,7 @@ An active trader starts the day by manually checking a dozen dashboards: rates, 
 
 - **Overnight cross-asset recap** — moves since the prior US close (equity futures, 2Y and 10Y yields via Treasury futures, FX including DXY, commodities, crypto), with a one-line synthesis.
 - **Economic calendar** — three-day high-impact events in Rome time (DST-aware), with released actuals for every currency, revisions to the previous print, "tentative" flags when a release time isn't confirmed, and market holidays / early closes (including US bank-only holidays when stocks still trade).
-- **Rates & credit** — full Treasury curve, 2s10s / 3m10y spreads, real yield and breakeven, and HY/IG credit spreads shown as a percentile versus both full history and the current five-year regime.
+- **Rates & credit** — a yield-curve chart (11 maturities, today vs one month and one year ago, with the move classified as bull/bear steepening or flattening), the Treasury curve, 2s10s / 3m10y spreads, real yield and breakeven, and HY/IG credit spreads shown as a percentile versus both full history and the current five-year regime.
 - **Rate expectations** — per-meeting hold / hike / cut probabilities for the next four FOMC meetings, derived from 30-day Fed Funds futures (ZQ) with the CME FedWatch methodology.
 - **Crypto** — BTC/ETH/SOL prices and dominance, spot-ETF flows, and aggregated multi-exchange funding, open interest and 24h liquidations.
 - **Liquidity & positioning** — stablecoin supply and 7/30/90-day net flows as a dry-powder proxy, each ranked as a percentile versus both full history and the last three years, plus Deribit put/call ratios and implied volatility (DVOL).

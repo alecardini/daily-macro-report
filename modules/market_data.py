@@ -264,6 +264,90 @@ def _credit_label(pctile):
         return "Stress", "warning"
 
 
+def _months_back(d, n):
+    """Stessa data n mesi prima (giorno limitato alla fine del mese: 31/03 → 28/02)."""
+    import calendar
+    y, m = d.year, d.month - n
+    while m <= 0:
+        m += 12
+        y -= 1
+    return d.replace(year=y, month=m, day=min(d.day, calendar.monthrange(y, m)[1]))
+
+
+def _curve_regime(d2, d10):
+    """Movimento della curva fra due date dai Δ (bp) di 2Y e 10Y, terminologia standard:
+    steepening/flattening = segno di Δ(10Y−2Y); bull/bear = segno dello spostamento medio
+    (rendimenti giù = bull). Sotto 5bp di variazione dello spread → shift parallelo."""
+    ds, avg = d10 - d2, (d2 + d10) / 2
+    if abs(ds) < 5:
+        if abs(avg) < 5:
+            return "Little changed"
+        return f"Parallel shift {'lower' if avg < 0 else 'higher'}"
+    shape = "steepening" if ds > 0 else "flattening"
+    if abs(avg) < 2:
+        return f"Twist {shape}"
+    return f"{'Bull' if avg < 0 else 'Bear'} {shape}"
+
+
+def get_yield_curve():
+    """Curva Treasury (11 scadenze FRED) oggi, 1 mese fa e 1 anno fa. Data 'oggi' = l'ultima
+    data comune a tutte le scadenze (niente punti di giorni diversi sulla stessa curva);
+    1M/1Y = ultima osservazione disponibile a quella data (festività → giorno precedente)."""
+    from concurrent.futures import ThreadPoolExecutor
+    series = getattr(config, "YIELD_CURVE_SERIES", {})
+    if not series:
+        return None
+    start = (datetime.now() - timedelta(days=400)).strftime("%Y-%m-%d")
+
+    def _pull(item):
+        label, (sid, _) = item
+        try:
+            return label, [(o["date"], float(o["value"]))
+                           for o in _fred_obs(sid, observation_start=start, sort_order="asc")]
+        except Exception as e:
+            print(f"[MarketData] FRED curve error {sid}: {e}")
+            return label, []
+
+    with ThreadPoolExecutor(4) as ex:
+        obs = dict(ex.map(_pull, series.items()))
+    if any(not v for v in obs.values()):
+        missing = [k for k, v in obs.items() if not v]
+        print(f"[MarketData] Yield curve skipped — missing tenors: {missing}")
+        return None
+
+    as_of = min(v[-1][0] for v in obs.values())
+    d0 = datetime.strptime(as_of, "%Y-%m-%d").date()
+    targets = {"current": d0, "1m": _months_back(d0, 1), "1y": _months_back(d0, 12)}
+
+    def _at(rows, day):
+        ds = day.strftime("%Y-%m-%d")
+        hit = [r for r in rows if r[0] <= ds]
+        return hit[-1] if hit else None
+
+    curves = {}
+    for key, day in targets.items():
+        pts = {k: _at(obs[k], day) for k in series}
+        if any(p is None for p in pts.values()):
+            print(f"[MarketData] Yield curve: no data for {key} ({day})")
+            continue
+        curves[key] = {"date": max(p[0] for p in pts.values()),
+                       "values": {k: p[1] for k, p in pts.items()}}
+    if "current" not in curves:
+        return None
+
+    cur = curves["current"]["values"]
+    deltas, regimes = {}, {}
+    for key in ("1m",):          # Δ solo a 1 mese (la curva a 1 anno resta come livello)
+        if key in curves:
+            old = curves[key]["values"]
+            deltas[key] = {k: round((cur[k] - old[k]) * 100) for k in series}
+            regimes[key] = _curve_regime(deltas[key]["2Y"], deltas[key]["10Y"])
+    print(f"[MarketData] Yield curve: {len(series)} tenors, as of {as_of}, "
+          f"{', '.join(f'{k}: {v}' for k, v in regimes.items())}")
+    return {"tenors": {k: v[1] for k, v in series.items()}, "curves": curves,
+            "deltas": deltas, "regimes": regimes, "source": "FRED (US Treasury constant-maturity)"}
+
+
 def get_treasury_yields():
     """
     US Treasury yields + curve signals + real/breakeven + credit spreads, from FRED.
@@ -349,6 +433,12 @@ def get_treasury_yields():
             print(f"[MarketData] FRED credit error {sid}: {e}")
 
     yields["_signals"] = signals
+
+    try:
+        yields["_curve"] = get_yield_curve()
+    except Exception as e:
+        print(f"[MarketData] Yield curve error: {e}")
+        yields["_curve"] = None
     return yields
 
 
