@@ -713,7 +713,7 @@ def _parse_ff_json(data, target_dates):
                 _fa = page.get("actual") \
                       or _fred_actual_for(raw_title, currency, event_dt_rome, now_rome) \
                       or _fxs_actual_for(currency, event_dt, event.get("forecast") or "",
-                                         event.get("previous") or "", target_dates)
+                                         event.get("previous") or "", target_dates, raw_title)
                 if _fa:
                     actual_raw, actual_overdue = _fa, False
 
@@ -725,7 +725,7 @@ def _parse_ff_json(data, target_dates):
             # bloccata): se FF funziona resta l'unica fonte delle revisioni, come prima.
             if not revision and not page.get("actual") and event_dt_rome < now_rome:
                 revision = _fxs_revision_for(currency, event_dt, event.get("forecast") or "",
-                                             previous_raw, target_dates) or ""
+                                             previous_raw, target_dates, raw_title) or ""
             if revision and revision.strip() == previous_raw.strip():
                 revision = ""
 
@@ -835,7 +835,19 @@ def _fxs_matches(ff_str, fxs_val):
         return False
 
 
-def _fxs_match(currency, event_dt, forecast, previous, target_dates):
+# Tipo di dato, per i soli eventi flash: se il titolo FF contiene la chiave, il nome FXStreet
+# deve contenere la corrispondente ("Flash Manufacturing PMI" ↔ "... Manufacturing PMI",
+# "CPI m/m" ↔ "Consumer Price Index (MoM)").
+_FXS_KIND = {"manufactur": "manufactur", "services": "services", "composite": "composite",
+             "m/m": "mom", "y/y": "yoy", "q/q": "qoq"}
+
+
+def _fxs_same_kind(ff_title, fxs_name):
+    t, n = ff_title.lower(), fxs_name.lower()
+    return all(v in n for k, v in _FXS_KIND.items() if k in t)
+
+
+def _fxs_match(currency, event_dt, forecast, previous, target_dates, title=""):
     """L'UNICO evento FXStreet già pubblicato che corrisponde all'evento FF (regole sopra),
     con le precisioni FF per formattare; altrimenti None."""
     fc, pv = _ff_num(forecast), _ff_num(previous)
@@ -853,7 +865,17 @@ def _fxs_match(currency, event_dt, forecast, previous, target_dates):
             continue
         if int(t.timestamp()) // 60 != ts:
             continue
-        if _fxs_matches(forecast, e.get("consensus")) and _fxs_matches(previous, e.get("previous")):
+        # Eventi FLASH/preliminari (16/12/2026, JP Flash Manufacturing PMI: FF previous 53.7 vs
+        # FXStreet 53.6): il "previous" può essere il flash O il definitivo del mese prima a
+        # seconda della fonte → per questi si richiede solo il consenso (più unicità e minuto).
+        # In cambio, per i flash il TIPO di dato deve coincidere (_fxs_same_kind): senza il
+        # controllo sul previous, un PMI servizi con lo stesso consenso potrebbe agganciare
+        # la riga del manifatturiero.
+        if e.get("isPreliminary"):
+            prev_ok = _fxs_same_kind(title, e.get("name") or "")
+        else:
+            prev_ok = _fxs_matches(previous, e.get("previous"))
+        if _fxs_matches(forecast, e.get("consensus")) and prev_ok:
             cands.append(e)
     if len(cands) != 1:
         return None
@@ -867,9 +889,9 @@ def _fxs_fmt_like_ff(v, dec, suffix):
         return None
 
 
-def _fxs_actual_for(currency, event_dt, forecast, previous, target_dates):
+def _fxs_actual_for(currency, event_dt, forecast, previous, target_dates, title=""):
     """Actual da FXStreet per un evento FF, formattato come FF; altrimenti None."""
-    m = _fxs_match(currency, event_dt, forecast, previous, target_dates)
+    m = _fxs_match(currency, event_dt, forecast, previous, target_dates, title)
     if not m:
         return None
     val = _fxs_fmt_like_ff(m[0]["actual"], m[1], m[2])
@@ -878,12 +900,13 @@ def _fxs_actual_for(currency, event_dt, forecast, previous, target_dates):
     return val
 
 
-def _fxs_revision_for(currency, event_dt, forecast, previous, target_dates):
+def _fxs_revision_for(currency, event_dt, forecast, previous, target_dates, title=""):
     """Revisione del previous da FXStreet (campo 'revised' = valore rivisto, 'previous' =
     quello pubblicato all'epoca: stessa semantica di FF, verificata il 23/09/2026).
     Formattata con la precisione del previous FF; None se assente o uguale al previous."""
-    m = _fxs_match(currency, event_dt, forecast, previous, target_dates)
-    if not m or m[0].get("revised") is None:
+    m = _fxs_match(currency, event_dt, forecast, previous, target_dates, title)
+    # Niente revisione per i flash: il "previous" non ha lo stesso significato nelle due fonti.
+    if not m or m[0].get("revised") is None or m[0].get("isPreliminary"):
         return None
     _, dec, suffix = _ff_num(previous)
     val = _fxs_fmt_like_ff(m[0]["revised"], dec, suffix)
