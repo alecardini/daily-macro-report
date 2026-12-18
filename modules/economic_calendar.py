@@ -811,18 +811,20 @@ def _fxs_window(target_dates):
 # verifica anti-bot di Cloudflare ("Just a moment...", 403) → mancava l'actual della RBNZ.
 # FXStreet usa NOMI diversi da FF ("Consumer Price Index (MoM)" vs "CPI m/m"), quindi niente
 # abbinamento per nome: si accetta solo se c'è ESATTAMENTE UN evento FXStreet con stessa
-# valuta, stesso orario al minuto e stessi forecast E previous (numerici, alla precisione
+# valuta, stesso orario al minuto (eccezione: eventi senza orario fisso) e stessi forecast E previous (numerici, alla precisione
 # mostrata da FF). Ambiguo o non verificabile → nessun actual ("View data"), mai uno sbagliato.
-_FF_NUM = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*([%KMBT]?)\s*$")
+# Prefisso facoltativo "<"/">": FF scrive così alcuni tassi di policy (BoJ "<1.50%", 18/12/2026).
+_FF_NUM = re.compile(r"^\s*([<>]?)\s*(-?\d+(?:\.\d+)?)\s*([%KMBT]?)\s*$")
 
 
 def _ff_num(s):
-    """'3.00%' → (3.0, 2, '%'); '192K' → (192.0, 0, 'K'); non numerico → None."""
+    """'3.00%' → (3.0, 2, '%', ''); '192K' → (192.0, 0, 'K', ''); '<1.50%' → (1.5, 2, '%', '<');
+    non numerico → None."""
     m = _FF_NUM.match(s or "")
     if not m:
         return None
-    num = m.group(1)
-    return float(num), (len(num.split(".")[1]) if "." in num else 0), m.group(2)
+    num = m.group(2)
+    return float(num), (len(num.split(".")[1]) if "." in num else 0), m.group(3), m.group(1)
 
 
 def _fxs_matches(ff_str, fxs_val):
@@ -863,7 +865,12 @@ def _fxs_match(currency, event_dt, forecast, previous, target_dates, title=""):
             t = datetime.fromisoformat(e["dateUtc"].replace("Z", "+00:00"))
         except Exception:
             continue
-        if int(t.timestamp()) // 60 != ts:
+        # Orario: stesso minuto. Eccezione per gli eventi SENZA orario fisso (FXStreet
+        # isTentative, es. BoJ: annuncia a fine riunione; 18/12/2026 FF 02:53 vs FXStreet 02:54,
+        # e prima dell'aggiornamento FF mostra un orario segnaposto): tolleranza ±2 ore. Il
+        # resto dei controlli (consenso, previous, candidato unico) resta stretto.
+        tol = 120 if e.get("isTentative") else 0
+        if abs(int(t.timestamp()) // 60 - ts) > tol:
             continue
         # Eventi FLASH/preliminari (16/12/2026, JP Flash Manufacturing PMI: FF previous 53.7 vs
         # FXStreet 53.6): il "previous" può essere il flash O il definitivo del mese prima a
@@ -879,12 +886,12 @@ def _fxs_match(currency, event_dt, forecast, previous, target_dates, title=""):
             cands.append(e)
     if len(cands) != 1:
         return None
-    return cands[0], max(pv[1], fc[1]), pv[2]
+    return cands[0], max(pv[1], fc[1]), pv[2], pv[3]
 
 
-def _fxs_fmt_like_ff(v, dec, suffix):
+def _fxs_fmt_like_ff(v, dec, suffix, prefix=""):
     try:
-        return f"{float(v):.{dec}f}{suffix}"
+        return f"{prefix}{float(v):.{dec}f}{suffix}"
     except (TypeError, ValueError):
         return None
 
@@ -894,7 +901,7 @@ def _fxs_actual_for(currency, event_dt, forecast, previous, target_dates, title=
     m = _fxs_match(currency, event_dt, forecast, previous, target_dates, title)
     if not m:
         return None
-    val = _fxs_fmt_like_ff(m[0]["actual"], m[1], m[2])
+    val = _fxs_fmt_like_ff(m[0]["actual"], m[1], m[2], m[3])
     if val:
         print(f"[Calendar] actual da FXStreet: {currency} {m[0].get('name')} = {val}")
     return val
@@ -908,8 +915,8 @@ def _fxs_revision_for(currency, event_dt, forecast, previous, target_dates, titl
     # Niente revisione per i flash: il "previous" non ha lo stesso significato nelle due fonti.
     if not m or m[0].get("revised") is None or m[0].get("isPreliminary"):
         return None
-    _, dec, suffix = _ff_num(previous)
-    val = _fxs_fmt_like_ff(m[0]["revised"], dec, suffix)
+    _, dec, suffix, prefix = _ff_num(previous)
+    val = _fxs_fmt_like_ff(m[0]["revised"], dec, suffix, prefix)
     if not val or val == previous.strip():
         return None
     print(f"[Calendar] revisione da FXStreet: {currency} {m[0].get('name')} {previous} → {val}")
