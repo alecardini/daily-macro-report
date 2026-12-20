@@ -8,3 +8,4 @@ config_local.py
 *.html
 .DS_Store
 .cache/
+logs/

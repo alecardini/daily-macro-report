@@ -1,9 +1,9 @@
 """
 Crypto Data Module
 
-- BTC, ETH, SOL: prezzi + variazioni (CoinGecko)
-- ETF flows BTC/ETH/SOL: SoSoValue (API con chiave, giornata chiusa + dettaglio per fondo) → fallback farside.co.uk
-- Liquidazioni: CoinGlass API
+- BTC, ETH, SOL, HYPE: prezzi + variazioni (CoinGecko)
+- ETF flows BTC/ETH/SOL/HYPE: SoSoValue (API con chiave, giornata chiusa + dettaglio per fondo) → fallback farside.co.uk
+- Funding, open interest, liquidazioni 24h: Coinalyze (Binance + Bybit + OKX + Hyperliquid)
 - Crypto Fear & Greed: alternative.me (API pubblica)
 """
 
@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 import sys, os, json, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import config
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 
 def fmt_large(val):
@@ -41,11 +41,11 @@ def fmt_price(val, decimals=2):
 
 
 # ─────────────────────────────────────────────────────────────
-# COINGECKO: BTC, ETH, SOL
+# COINGECKO: BTC, ETH, SOL, HYPE
 # ─────────────────────────────────────────────────────────────
 
 def get_crypto_prices():
-    """BTC, ETH, SOL da CoinGecko (API gratuita)."""
+    """BTC, ETH, SOL, HYPE da CoinGecko (API gratuita)."""
     print("[Crypto] Fetching crypto prices from CoinGecko...")
     try:
         ids = ",".join(config.CRYPTO_ASSETS.values())
@@ -324,9 +324,66 @@ def _fetch_sosovalue(asset_name):
         return None
 
 
+def _fetch_sosovalue_by_fund(asset_name, tickers):
+    """Flussi ETF sommando i singoli fondi (HYPE: gli endpoint aggregati non lo accettano).
+    Usa l'ultima giornata in cui TUTTI i fondi hanno il flusso: mai una somma parziale.
+    None → farside."""
+    cached, is_stale = _load_farside_cache(f"soso_{asset_name}")
+    if cached and not is_stale:
+        return cached
+    if not _soso_key():
+        return None
+    try:
+        today = datetime.now().date()
+        params = {"start_date": (today - timedelta(days=12)).isoformat(), "end_date": today.isoformat()}
+        funds = {}
+        for tk in tickers:
+            funds[tk] = {str(r.get("date"))[:10]: r
+                         for r in (_soso_get(f"/etfs/{tk}/history", params) or [])
+                         if _num_or_none(r.get("net_inflow")) is not None}
+        days = set.intersection(*(set(f) for f in funds.values()))
+        if not days:
+            print(f"[Crypto] SoSoValue {asset_name}: nessuna giornata chiusa per tutti i fondi → farside")
+            return None
+        ds = max(days)
+        day = datetime.strptime(ds, "%Y-%m-%d").date()
+        if (today - day).days > _SOSOVALUE_MAX_STALE:
+            print(f"[Crypto] SoSoValue {asset_name}: dato fermo al {day} → farside")
+            return None
+
+        def _sum(field):
+            vals = [_num_or_none(f[ds].get(field)) for f in funds.values()]
+            return None if any(v is None for v in vals) else sum(vals)
+
+        total_m, cum, nav = _sum("net_inflow") / 1e6, _sum("cum_inflow"), _sum("net_assets")
+        result = {
+            "last_date": day.strftime("%d %b %Y"),
+            "daily_total_m": total_m,
+            "daily_total_fmt": _fmt_flow_m(total_m),
+            "daily_total_raw": total_m * 1e6,
+            "by_etf": {tk: _num_or_none(f[ds]["net_inflow"]) / 1e6 for tk, f in funds.items()},
+            "cumulative_total_m": cum / 1e6 if cum is not None else None,
+            "cumulative_fmt": fmt_large(cum) if cum is not None else "N/A",
+            "net_assets_fmt": fmt_large(nav) if nav is not None else None,
+            "direction": "up" if total_m > 0 else "down" if total_m < 0 else "neutral",
+            "source": f"SoSoValue — {asset_name} ETF Flows",
+        }
+        print(f"[Crypto] SoSoValue {asset_name}: {result['daily_total_fmt']} ({result['last_date']}, "
+              f"{len(funds)} ETF, giornata chiusa)")
+        _save_farside_cache(f"soso_{asset_name}", result)
+        return result
+    except Exception as e:
+        print(f"[Crypto] SoSoValue {asset_name} non disponibile ({e}) → farside")
+        return None
+
+
 def _fetch_etf_flows(asset_name, farside_url):
     """Flussi ETF: SoSoValue se la giornata è chiusa, altrimenti farside (fallback)."""
-    return _fetch_sosovalue(asset_name) or _fetch_farside(farside_url, asset_name)
+    if asset_name == "HYPE":
+        soso = _fetch_sosovalue_by_fund(asset_name, config.HYPE_ETF_TICKERS)
+    else:
+        soso = _fetch_sosovalue(asset_name)
+    return soso or _fetch_farside(farside_url, asset_name)
 
 
 def _fetch_farside(url, asset_name):
@@ -466,67 +523,84 @@ def get_eth_etf_flows():
 
 
 def get_sol_etf_flows():
-    # farside usa /sol/ per Solana (URL diverso da BTC/ETH)
-    r = _etf_flows_result("SOL", "https://farside.co.uk/sol/")
-    if not r["farside"]:
-        # Fallback: tutto zero (SOL ETF ancora piccoli, flows spesso $0)
-        r.update(total_inflow_raw=0, total_inflow_24h="$0.00M", total_direction="neutral")
-    return r
+    # farside usa /sol/ per Solana (URL diverso da BTC/ETH). Se entrambe le fonti falliscono
+    # il riquadro mostra N/A: uno zero sarebbe indistinguibile da un vero giorno senza flussi.
+    return _etf_flows_result("SOL", "https://farside.co.uk/sol/")
 
 
-# ─────────────────────────────────────────────────────────────
-# COINGLASS: Liquidazioni
-# ─────────────────────────────────────────────────────────────
+def get_hype_etf_flows():
+    return _etf_flows_result("HYPE", "https://farside.co.uk/hyp/")
+
 
 # ─────────────────────────────────────────────────────────────
 # COINALYZE — derivati crypto aggregati multi-exchange (funding, OI, liquidazioni)
 # ─────────────────────────────────────────────────────────────
+#
+# 20/12/2026 — riscritto. Il limite Coinalyze è 40 chiamate/minuto e OGNI SIMBOLO conta come
+# una chiamata: con tutti i mercati (69 simboli × 3 dati) si prendeva 429, un blocco poteva
+# restare fuori e il totale usciva parziale senza avviso (SOL $273M invece di $1.61B).
+# Ora: solo i 4 exchange principali (~95% dell'OI), finestra mobile che rispetta il limite, e
+# se manca anche un solo blocco il dato di quella crypto è N/A, mai un totale parziale.
 
+_DERIV_ASSETS     = ("BTC", "ETH", "SOL", "HYPE")
+_CZ_VENUES        = {"A": "Binance", "6": "Bybit", "3": "OKX", "H": "Hyperliquid"}
+_CZ_SOURCE        = "Coinalyze · Binance, Bybit, OKX, Hyperliquid"
 _COINALYZE_BASE   = "https://api.coinalyze.net/v1"
-_CZ_MARKETS_CACHE = "/tmp/coinalyze_markets_cache.json"
+_CZ_MARKETS_CACHE = "/tmp/coinalyze_markets_cache_v2.json"
 _CZ_MARKETS_TTL   = 7 * 24 * 3600      # lista mercati cambia raramente
-_CZ_DERIV_CACHE   = "/tmp/coinalyze_deriv_cache.json"
-_CZ_DERIV_TTL     = 30 * 60            # evita di rifare ~12 call su rigenerazioni ravvicinate
-
-# Pacing ADATTIVO condiviso: invece di martellare e poi fare backoff (che alimenta il
-# throttle), teniamo un gap minimo tra chiamate e lo ALLARGHIAMO quando becchiamo un 429.
-# Così ci auto-tariamo sul rate reale di Coinalyze (qualunque sia) e le chiamate passano al
-# primo colpo → dati completi nel tempo minimo. Stato per-processo (si ri-tara ogni run).
-_CZ_MIN_GAP = 2.0     # spaziatura iniziale tra chiamate (s)
-_CZ_MAX_GAP = 10.0    # tetto della cadenza adattiva
-_cz_pace = {"gap": _CZ_MIN_GAP, "last": 0.0}
+_CZ_DERIV_CACHE   = "/tmp/coinalyze_deriv_cache_v2.json"
+_CZ_DERIV_TTL     = 30 * 60            # evita di rifare le chiamate su rigenerazioni ravvicinate
+_CZ_LIMIT         = 40                 # simboli per finestra
+_CZ_WINDOW        = 61.0               # s
+_cz_used = []                          # [(istante, simboli)] dell'ultimo minuto
 
 
-def _cz_get(ep, **params):
+def _cz_wait_slot(n):
+    """Attende finché nell'ultimo minuto c'è posto per altri n simboli."""
+    while True:
+        now = time.time()
+        _cz_used[:] = [(t, k) for t, k in _cz_used if now - t < _CZ_WINDOW]
+        if not _cz_used or sum(k for _, k in _cz_used) + n <= _CZ_LIMIT:
+            return
+        time.sleep(max(0.2, _CZ_WINDOW - (now - _cz_used[0][0])))
+
+
+def _cz_get(ep, symbols=None, **params):
+    """GET Coinalyze. Su 429 attende quanto indicato da Retry-After. None se non disponibile."""
     key = getattr(config, "COINALYZE_API_KEY", "")
     if not key or key == "YOUR_COINALYZE_API_KEY_HERE":
         return None
-    params["api_key"] = key
-    for attempt in range(2):     # 1 chiamata + 1 retry EFFICIENTE (attesa lunga singola)
-        # pacing: rispetta il gap corrente dall'ultima chiamata
-        wait = _cz_pace["gap"] - (time.time() - _cz_pace["last"])
-        if wait > 0:
-            time.sleep(wait)
+    n = len(symbols) if symbols else 1
+    if symbols:
+        params["symbols"] = ",".join(symbols)
+    for attempt in range(3):
+        _cz_wait_slot(n)
+        _cz_used.append((time.time(), n))
         try:
-            r = requests.get(_COINALYZE_BASE + ep, params=params, timeout=15)
-            _cz_pace["last"] = time.time()
-            if r.status_code == 200:
-                return r.json()
-            if r.status_code == 429:
-                # adattivo: rallenta la cadenza per TUTTE le chiamate successive
-                _cz_pace["gap"] = min(_CZ_MAX_GAP, _cz_pace["gap"] * 1.6)
-                if attempt == 0:
-                    time.sleep(15)   # attesa lunga: la finestra rientra → il retry passa
-                    continue
-        except Exception:
-            _cz_pace["last"] = time.time()
-            if attempt == 0:
-                time.sleep(5); continue
-        return None
+            r = requests.get(_COINALYZE_BASE + ep, params=params, timeout=15,
+                             headers={"api_key": key})
+        except requests.RequestException as e:
+            print(f"[Crypto] Coinalyze {ep}: {type(e).__name__} (tentativo {attempt+1}/3)")
+            time.sleep(3)
+            continue
+        if r.status_code == 200:
+            return r.json()
+        print(f"[Crypto] Coinalyze {ep}: HTTP {r.status_code} (tentativo {attempt+1}/3)")
+        if r.status_code == 429 and attempt < 2:
+            try:
+                wait = float(r.headers.get("Retry-After") or 60)
+            except ValueError:
+                wait = 60.0
+            time.sleep(min(wait, 90) + 1)
+        elif r.status_code >= 500:
+            time.sleep(3)
+        else:
+            return None
     return None
 
-def _cz_perp_symbols():
-    """Lista symbol perp per BTC/ETH/SOL + mappa symbol→base. Cache 7 giorni."""
+
+def _cz_markets():
+    """Perpetual dei 4 exchange: {simbolo: {base, ex, native}}. Cache 7 giorni."""
     try:
         with open(_CZ_MARKETS_CACHE) as f:
             c = json.load(f)
@@ -537,42 +611,93 @@ def _cz_perp_symbols():
     mk = _cz_get("/future-markets")
     if not isinstance(mk, list):
         return None
-    by_base, sym2base = {}, {}
-    for base in ("BTC", "ETH", "SOL"):
-        syms = [m["symbol"] for m in mk if m.get("base_asset") == base and m.get("is_perpetual")]
-        by_base[base] = syms
-        for s in syms:
-            sym2base[s] = base
-    data = {"by_base": by_base, "sym2base": sym2base}
-    try:
-        with open(_CZ_MARKETS_CACHE, "w") as f:
-            json.dump({"_ts": time.time(), "data": data}, f)
-    except Exception:
-        pass
+    # quote_asset BTC (ETHBTC) escluso: non è una posizione in dollari.
+    data = {m["symbol"]: {"base": m["base_asset"], "ex": m["exchange"], "native": m["symbol_on_exchange"]}
+            for b in _DERIV_ASSETS for m in mk
+            if m.get("base_asset") == b and m.get("is_perpetual")
+            and m.get("exchange") in _CZ_VENUES and m.get("quote_asset") != "BTC"}
+    if data:
+        try:
+            with open(_CZ_MARKETS_CACHE, "w") as f:
+                json.dump({"_ts": time.time(), "data": data}, f)
+        except Exception:
+            pass
     return data
 
-def _cz_chunks(lst, n=20):
-    for i in range(0, len(lst), n):
-        yield lst[i:i+n]
+
+def _funding_intervals(markets):
+    """Ore tra due funding per ogni mercato, lette dagli exchange: {simbolo: ore}. Serve perché
+    Coinalyze dà il tasso del SINGOLO intervallo (Hyperliquid 1h, HYPE su Binance 4h, altri 8h).
+    Un mercato il cui intervallo non è leggibile resta fuori dalla media."""
+    def _json(url, **params):
+        r = requests.get(url, params=params, timeout=10)
+        r.raise_for_status()
+        return r.json()
+
+    out = {s: 1.0 for s, m in markets.items() if m["ex"] == "H"}   # Hyperliquid: sempre orario
+    try:
+        # L'elenco riporta gli intervalli modificati; chi non c'è usa lo standard di 8 ore.
+        bn = {x["symbol"]: float(x["fundingIntervalHours"])
+              for x in _json("https://fapi.binance.com/fapi/v1/fundingInfo")}
+        out.update({s: bn.get(m["native"], 8.0) for s, m in markets.items() if m["ex"] == "A"})
+    except Exception as e:
+        print(f"[Crypto] Intervalli funding Binance non disponibili ({type(e).__name__})")
+    for base in _DERIV_ASSETS:
+        try:
+            lst = _json("https://api.bybit.com/v5/market/instruments-info",
+                        category="linear", baseCoin=base)["result"]["list"]
+            by = {x["symbol"]: float(x["fundingInterval"]) / 60 for x in lst if x.get("fundingInterval")}
+            out.update({s: by[m["native"]] for s, m in markets.items()
+                        if m["ex"] == "6" and m["base"] == base and by.get(m["native"])})
+        except Exception as e:
+            print(f"[Crypto] Intervalli funding Bybit {base} non disponibili ({type(e).__name__})")
+    for s, m in markets.items():
+        if m["ex"] != "3":
+            continue
+        try:
+            d = _json("https://www.okx.com/api/v5/public/funding-rate", instId=m["native"])["data"][0]
+            hours = (int(d["nextFundingTime"]) - int(d["fundingTime"])) / 3.6e6
+            if 0 < hours <= 24:
+                out[s] = hours
+        except Exception as e:
+            print(f"[Crypto] Intervallo funding OKX {m['native']} non disponibile ({type(e).__name__})")
+    return out
+
 
 def _funding_label(fr_pct):
-    """fr_pct = funding rate in % per 8h. Bande fisse convenzionali (funding = metrica recente, no standard desk)."""
+    """fr_pct = funding in % per 8h. Bande convenzionali (non esiste uno standard ufficiale):
+    0.01% è il valore BASE degli exchange, quindi neutrale; sotto zero sono gli short a pagare."""
     if fr_pct > 0.05:
         return "Overheated Longs", "warning"      # leva long affollata, rischio squeeze/reversal
-    elif fr_pct >= 0.01:
+    if fr_pct >= 0.02:
         return "Bullish Positioning", "positive"
-    elif fr_pct > -0.01:
+    if fr_pct >= 0:
         return "Neutral", "neutral"
-    else:
-        return "Shorts Crowded", "negative"       # potenziale short squeeze (contrarian)
+    if fr_pct > -0.01:
+        return "Bearish Positioning", "negative"
+    return "Shorts Crowded", "negative"           # potenziale short squeeze (contrarian)
+
+
+def _funding_fields(fr_8h):
+    label, dirn = _funding_label(fr_8h)
+    return {"funding_rate": f"{fr_8h:.4f}% / 8h ({fr_8h * 3 * 365:.1f}% ann.)",
+            "funding_direction": dirn, "funding_note": label}
+
+
+def _weighted_funding(rates, oi, hours):
+    """Media del funding a 8h pesata per open interest. None se i mercati utilizzabili coprono
+    meno dell'80% dell'OI (media non rappresentativa)."""
+    total = sum(oi.values())
+    ok = [s for s in oi if s in rates and s in hours and oi[s] > 0]
+    w = sum(oi[s] for s in ok)
+    if not total or w / total < 0.8:
+        return None
+    return sum(rates[s] * 8.0 / hours[s] * oi[s] for s in ok) / w
+
 
 def _get_coinalyze_derivatives():
-    """
-    OI + funding + liquidazioni 24h AGGREGATI multi-exchange da Coinalyze.
-    Ritorna {sym: {...campi...}} oppure {} se non disponibile (→ fallback Binance/OKX).
-    Cache 30 min su disco per non rifare ~12 call su rigenerazioni ravvicinate.
-    """
-    # cache
+    """OI + funding + liquidazioni 24h aggregati. Ritorna {sym: {...}}: un campo c'è solo se
+    TUTTI i blocchi di simboli di quella crypto hanno risposto. Cache 30 min (solo se completo)."""
     try:
         with open(_CZ_DERIV_CACHE) as f:
             c = json.load(f)
@@ -581,94 +706,66 @@ def _get_coinalyze_derivatives():
     except Exception:
         pass
 
-    mkt = _cz_perp_symbols()
-    if not mkt:
+    markets = _cz_markets()
+    if not markets:
         return {}
-    sym2base = mkt["sym2base"]
-    all_syms = [s for syms in mkt["by_base"].values() for s in syms]
-    if not all_syms:
-        return {}
-
+    symbols = list(markets)
     now = int(time.time())
-    agg = {b: {"oi_now": 0.0, "oi_prev": 0.0, "fr": [], "long": 0.0, "short": 0.0,
-               "has_oi": False, "has_fr": False, "has_liq": False} for b in ("BTC", "ETH", "SOL")}
 
-    # Accumulatori per-endpoint: ognuno ritorna True se il chunk ha risposto (lista, anche
-    # vuota), False se None (429/errore) → il chunk fallito va nella retry-pass.
-    def _acc_oi(data):
-        if not isinstance(data, list):
-            return False
-        for item in data:
-            b = sym2base.get(item.get("symbol")); hist = item.get("history", [])
-            if b and hist:
-                agg[b]["oi_now"]  += hist[-1].get("c", 0) or 0
-                agg[b]["oi_prev"] += (hist[-2].get("c", 0) if len(hist) >= 2 else hist[-1].get("c", 0)) or 0
-                agg[b]["has_oi"] = True
-        return True
-
-    def _acc_fr(data):
-        if not isinstance(data, list):
-            return False
-        for item in data:
-            b = sym2base.get(item.get("symbol")); v = item.get("value")
-            if b and v is not None:
-                agg[b]["fr"].append(float(v)); agg[b]["has_fr"] = True
-        return True
-
-    def _acc_liq(data):
-        if not isinstance(data, list):
-            return False
-        for item in data:
-            b = sym2base.get(item.get("symbol"))
-            if b:
-                for h in item.get("history", []):
-                    agg[b]["long"]  += h.get("l", 0) or 0
-                    agg[b]["short"] += h.get("s", 0) or 0
-                    agg[b]["has_liq"] = True
-        return True
-
-    def _fetch_all(ep, extra, acc):
-        """Fetch tutti i chunk per un endpoint (pacing adattivo in _cz_get) + RETRY-PASS sui
-        chunk falliti dopo cooldown → COMPLETEZZA garantita: nessun asset azzerato da un 429.
-        Con il pacing la retry-pass scatta di rado (fresh run: quasi mai)."""
-        failed = [c for c in _cz_chunks(all_syms) if not acc(_cz_get(ep, symbols=",".join(c), **extra))]
-        if failed:
-            time.sleep(12)
-            for c in failed:
-                acc(_cz_get(ep, symbols=",".join(c), **extra))
+    def _fetch_all(ep, **extra):
+        """→ ({simbolo: elemento}, {crypto con almeno un blocco mancante})"""
+        items, missing = {}, set()
+        for i in range(0, len(symbols), 20):
+            chunk = symbols[i:i + 20]
+            data = _cz_get(ep, symbols=chunk, **extra)
+            if isinstance(data, list):
+                items.update({x["symbol"]: x for x in data if x.get("symbol") in markets})
+            else:
+                missing |= {markets[s]["base"] for s in chunk}
+        if missing:
+            print(f"[Crypto] Coinalyze {ep}: incompleto per {', '.join(sorted(missing))} → N/A")
+        return items, missing
 
     # OI daily (last vs prev close = livello + 24h). Liq interval ORARIO = vera finestra rolling
     # 24h (il daily è etichettato a mezzanotte UTC → scartava il giorno prima, sommava parziale).
-    _fetch_all("/open-interest-history", {"interval": "daily", "from": now - 3 * 24 * 3600, "to": now, "convert_to_usd": "true"}, _acc_oi)
-    _fetch_all("/funding-rate", {}, _acc_fr)
-    _fetch_all("/liquidation-history", {"interval": "1hour", "from": now - 24 * 3600, "to": now, "convert_to_usd": "true"}, _acc_liq)
+    oi_items, oi_miss = _fetch_all("/open-interest-history", interval="daily", to=now,
+                                   convert_to_usd="true", **{"from": now - 3 * 24 * 3600})
+    fr_items, fr_miss = _fetch_all("/funding-rate")
+    lq_items, lq_miss = _fetch_all("/liquidation-history", interval="1hour", to=now,
+                                   convert_to_usd="true", **{"from": now - 24 * 3600})
+    hours = _funding_intervals(markets)
 
     out = {}
-    for b, a in agg.items():
+    for b in _DERIV_ASSETS:
         e = {}
-        if a["has_oi"] and a["oi_now"] > 0:
-            e["open_interest"] = fmt_large(a["oi_now"])
-            if a["oi_prev"] > 0:
-                chg = (a["oi_now"] - a["oi_prev"]) / a["oi_prev"] * 100
+        mine = [s for s in symbols if markets[s]["base"] == b]
+        hist = {s: oi_items[s]["history"] for s in mine if oi_items.get(s, {}).get("history")}
+        oi = {s: h[-1].get("c") or 0 for s, h in hist.items()}
+        if b not in oi_miss and sum(oi.values()) > 0:
+            oi_now = sum(oi.values())
+            oi_prev = sum((h[-2] if len(h) >= 2 else h[-1]).get("c") or 0 for h in hist.values())
+            e["open_interest"] = fmt_large(oi_now)
+            if oi_prev > 0:
+                chg = (oi_now - oi_prev) / oi_prev * 100
                 e["oi_change_fmt"] = f"{chg:+.1f}%"
                 e["oi_change_dir"] = "positive" if chg > 0 else "negative" if chg < 0 else "neutral"
-        if a["has_fr"] and a["fr"]:
-            avg = sum(a["fr"]) / len(a["fr"])
-            ann = avg * 3 * 365   # % per 8h → annualizzato (3 funding/giorno)
-            label, dirn = _funding_label(avg)
-            e["funding_rate"] = f"{avg:.4f}% ({ann:.1f}% ann.)"
-            e["funding_direction"] = dirn
-            e["funding_note"] = label
-        if a["has_liq"] and (a["long"] > 0 or a["short"] > 0):
-            e["long_raw"] = a["long"]; e["short_raw"] = a["short"]
-            e["long_24h"] = fmt_large(a["long"]); e["short_24h"] = fmt_large(a["short"])
-            e["total_24h"] = fmt_large(a["long"] + a["short"])
-            e["liq_note"] = "24h aggregated multi-exchange (Coinalyze)"
+            if b not in fr_miss:
+                rates = {s: float(fr_items[s]["value"]) for s in mine
+                         if fr_items.get(s, {}).get("value") is not None}
+                fr = _weighted_funding(rates, oi, hours)
+                if fr is not None:
+                    e.update(_funding_fields(fr))
+        if b not in lq_miss:
+            rows = [h for s in mine for h in lq_items.get(s, {}).get("history", [])]
+            lng, sht = sum(h.get("l") or 0 for h in rows), sum(h.get("s") or 0 for h in rows)
+            if lng > 0 or sht > 0:
+                e.update(long_raw=lng, short_raw=sht, long_24h=fmt_large(lng),
+                         short_24h=fmt_large(sht), total_24h=fmt_large(lng + sht))
         if e:
-            e["source"] = "Coinalyze (aggregated)"
+            e["source"] = _CZ_SOURCE
             out[b] = e
 
-    if out:
+    if all({"open_interest", "funding_rate", "total_24h"} <= set(out.get(b, {})) for b in _DERIV_ASSETS):
         try:
             with open(_CZ_DERIV_CACHE, "w") as f:
                 json.dump({"_ts": time.time(), "data": out}, f)
@@ -679,90 +776,32 @@ def _get_coinalyze_derivatives():
 
 def get_liquidations_and_oi():
     """
-    Liquidazioni + Open Interest + Funding Rate.
-    PRIMARIO: Coinalyze aggregato multi-exchange (funding, OI + change 24h, liquidazioni 24h).
-    FALLBACK per campo mancante: OKX (liq campione) + Binance FAPI (OI + funding single-exchange).
+    Funding, open interest e liquidazioni 24h da Coinalyze (4 exchange).
+    Se OI o liquidazioni mancano restano N/A: un solo exchange non è confrontabile col totale.
+    Il funding è un tasso, non una somma → riserva Binance, dichiarata come tale nel riquadro.
     """
-    print("[Crypto] Fetching derivatives (Coinalyze aggregated, fallback Binance/OKX)...")
+    print("[Crypto] Fetching derivatives (Coinalyze: Binance, Bybit, OKX, Hyperliquid)...")
     coinalyze = _get_coinalyze_derivatives()
     result = {}
-
-    okx_map = {"BTC": "BTC-USD", "ETH": "ETH-USD", "SOL": "SOL-USD"}
-    binance_map = {"BTC": "BTCUSDT", "ETH": "ETHUSDT", "SOL": "SOLUSDT"}
-    headers = {"User-Agent": "Mozilla/5.0"}
-
-    for sym in ["BTC", "ETH", "SOL"]:
+    for sym in _DERIV_ASSETS:
         entry = {
-            "long_raw": 0, "short_raw": 0,
-            "long_24h": "—", "short_24h": "—", "total_24h": "—",
-            "open_interest": "N/A",
-            "funding_rate": "N/A",
-            "funding_direction": "neutral",
-            "source": "OKX + Binance (public)",
+            "long_raw": None, "short_raw": None,
+            "long_24h": "N/A", "short_24h": "N/A", "total_24h": "N/A",
+            "open_interest": "N/A", "funding_rate": "N/A", "funding_direction": "neutral",
+            "source": _CZ_SOURCE,
             "url": "https://www.coinglass.com/LiquidationData",
         }
-        cz = coinalyze.get(sym)
-        if cz:
-            entry.update(cz)
-
-        # ── Fallback OKX: liquidazioni campione (solo se Coinalyze non le ha date) ──
-        if entry.get("total_24h") in ("—", "N/A", ""):
+        entry.update(coinalyze.get(sym, {}))
+        if entry["funding_rate"] == "N/A":
             try:
-                uly = okx_map[sym]
-                resp = requests.get(
-                    "https://www.okx.com/api/v5/public/liquidation-orders",
-                    params={"instType": "SWAP", "uly": uly, "state": "filled", "limit": 100},
-                    headers=headers, timeout=10,
-                )
-                details = resp.json().get("data", [{}])[0].get("details", [])
-                long_liq_usd = short_liq_usd = 0.0
-                for d in details:
-                    usd_val = float(d.get("sz", 0)) * float(d.get("bkPx", 0))
-                    if d.get("posSide") == "long":
-                        long_liq_usd += usd_val
-                    else:
-                        short_liq_usd += usd_val
-                entry.update({
-                    "long_raw": long_liq_usd, "short_raw": short_liq_usd,
-                    "long_24h": fmt_large(long_liq_usd), "short_24h": fmt_large(short_liq_usd),
-                    "total_24h": fmt_large(long_liq_usd + short_liq_usd),
-                    "liq_note": "OKX sample (~100 orders, fallback). Long liq = downside pressure. Short liq = short squeeze.",
-                })
+                hist = requests.get("https://fapi.binance.com/fapi/v1/fundingRate",
+                                    params={"symbol": f"{sym}USDT", "limit": 2}, timeout=8).json()
+                hrs = round((hist[1]["fundingTime"] - hist[0]["fundingTime"]) / 3.6e6)
+                entry.update(_funding_fields(float(hist[1]["fundingRate"]) * 100 * 8 / hrs))
+                entry["funding_note"] += " · Binance only"
             except Exception as e:
-                print(f"[Crypto] OKX liq fallback error {sym}: {e}")
-
-        # ── Fallback Binance: Open Interest (solo se mancante) ──
-        if entry.get("open_interest") in ("N/A", None):
-            try:
-                b_sym = binance_map[sym]
-                oi_val = float(requests.get(
-                    f"https://fapi.binance.com/fapi/v1/openInterest?symbol={b_sym}",
-                    headers=headers, timeout=8).json().get("openInterest", 0))
-                price_val = float(requests.get(
-                    f"https://fapi.binance.com/fapi/v1/ticker/price?symbol={b_sym}",
-                    headers=headers, timeout=8).json().get("price", 0))
-                entry["open_interest"] = fmt_large(oi_val * price_val)
-            except Exception as e:
-                print(f"[Crypto] Binance OI fallback error {sym}: {e}")
-
-        # ── Fallback Binance: Funding Rate (solo se mancante) ──
-        if entry.get("funding_rate") in ("N/A", None):
-            try:
-                b_sym = binance_map[sym]
-                fr_data = requests.get(
-                    f"https://fapi.binance.com/fapi/v1/fundingRate?symbol={b_sym}&limit=1",
-                    headers=headers, timeout=8).json()
-                if fr_data:
-                    fr = float(fr_data[0].get("fundingRate", 0)) * 100  # → % per 8h
-                    label, dirn = _funding_label(fr)
-                    entry["funding_rate"] = f"{fr:.4f}% ({fr*3*365:.1f}% ann.)"
-                    entry["funding_direction"] = dirn
-                    entry["funding_note"] = label
-            except Exception as e:
-                print(f"[Crypto] Binance funding fallback error {sym}: {e}")
-
+                print(f"[Crypto] Binance funding fallback error {sym}: {type(e).__name__}")
         result[sym] = entry
-
     return result
 
 
@@ -818,6 +857,8 @@ def get_all_crypto_data():
     eth_etf = get_eth_etf_flows()
     time.sleep(2)
     sol_etf = get_sol_etf_flows()
+    time.sleep(2)
+    hype_etf = get_hype_etf_flows()
     liquidations = get_liquidations_and_oi()
     fear_greed = get_crypto_fear_greed()
     return {
@@ -825,6 +866,7 @@ def get_all_crypto_data():
         "btc_etf": btc_etf,
         "eth_etf": eth_etf,
         "sol_etf": sol_etf,
+        "hype_etf": hype_etf,
         "liquidations": liquidations,
         "fear_greed": fear_greed,
     }

@@ -5,7 +5,7 @@ Esegui ogni mattina: python generate_report.py
 Output: report.html (si apre automaticamente nel browser)
 """
 
-import sys, os, time
+import sys, os, re, time, glob
 from datetime import datetime
 import pytz
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,6 +14,47 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 ROME_TZ = pytz.timezone("Europe/Rome")
 OUTPUT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "report.html")
+
+
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+LOG_KEEP = 30
+_MAIL_RE = re.compile(r"[\w.+-]+(?:@|%40)[\w-]+\.[\w.-]+")
+
+
+class _Tee:
+    """Writes to the terminal and to the run log; API keys and mail addresses are masked in the log."""
+    def __init__(self, stream, logfile, keys):
+        self._stream, self._log, self._keys = stream, logfile, keys
+
+    def write(self, text):
+        self._stream.write(text)
+        for k in self._keys:
+            text = text.replace(k, "***")
+        self._log.write(_MAIL_RE.sub("***", text))
+        self._log.flush()
+        return len(text)
+
+    def flush(self):
+        self._stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def start_log():
+    """One file per run in logs/ (git-ignored), keeping only the last LOG_KEEP."""
+    try:
+        import config
+        keys = [v for k, v in vars(config).items()
+                if k.endswith("_KEY") and isinstance(v, str) and len(v) >= 6 and not v.startswith("YOUR_")]
+        os.makedirs(LOG_DIR, exist_ok=True)
+        name = datetime.now(ROME_TZ).strftime("run_%Y%m%d_%H%M%S.log")
+        f = open(os.path.join(LOG_DIR, name), "w", encoding="utf-8")
+        sys.stdout, sys.stderr = _Tee(sys.stdout, f, keys), _Tee(sys.stderr, f, keys)
+        for old in sorted(glob.glob(os.path.join(LOG_DIR, "run_*.log")))[:-LOG_KEEP]:
+            os.remove(old)
+    except Exception as e:
+        print(f"Run log not available: {e}")
 
 
 def banner():
@@ -30,8 +71,8 @@ def check_config():
         w.append("⚠  NEWSAPI_KEY → Bloomberg/WSJ/NYT/FT aggregator not available")
     if config.FRED_API_KEY == "YOUR_FRED_API_KEY_HERE":
         w.append("⚠  FRED_API_KEY → Treasury yields from Yahoo Finance (fallback)")
-    if config.COINGLASS_API_KEY == "YOUR_COINGLASS_API_KEY_HERE":
-        w.append("⚠  COINGLASS_API_KEY → Liquidations from OKX public API (sample, not full 24h)")
+    if getattr(config, "COINALYZE_API_KEY", "") in ("", "YOUR_COINALYZE_API_KEY_HERE"):
+        w.append("⚠  COINALYZE_API_KEY → Crypto open interest and liquidations not available")
     if getattr(config, "CMC_API_KEY", "YOUR_CMC_API_KEY_HERE") == "YOUR_CMC_API_KEY_HERE":
         w.append("⚠  CMC_API_KEY → Crypto F&G: alternative.me + MA30 average (no CMC as second provider)")
     if w:
@@ -52,6 +93,7 @@ def fetch(name, func, *args, **kwargs):
 
 
 def main():
+    start_log()
     banner()
     check_config()
 
@@ -117,6 +159,7 @@ def main():
         "btc_etf":      crypto_raw.get("btc_etf", {}),
         "eth_etf":      crypto_raw.get("eth_etf", {}),
         "sol_etf":      crypto_raw.get("sol_etf", {}),
+        "hype_etf":     crypto_raw.get("hype_etf", {}),
         "liquidations": crypto_raw.get("liquidations", {}),
     }
 
@@ -173,16 +216,12 @@ def main():
     # ── Micro Analisi ──
     print("\nGenerating analysis...")
     prices  = data["crypto"].get("prices", {})
-    btc_etf = data["crypto"].get("btc_etf", {})
-    eth_etf = data["crypto"].get("eth_etf", {})
-    sol_etf = data["crypto"].get("sol_etf", {})
     liqs    = data["crypto"].get("liquidations", {})
 
     data["analyses"] = {
         "crypto": {
-            "BTC": analyze_crypto("BTC", prices.get("BTC"), btc_etf, liqs.get("BTC")),
-            "ETH": analyze_crypto("ETH", prices.get("ETH"), eth_etf, liqs.get("ETH")),
-            "SOL": analyze_crypto("SOL", prices.get("SOL"), sol_etf, liqs.get("SOL")),
+            sym: analyze_crypto(sym, prices.get(sym), data["crypto"].get(f"{sym.lower()}_etf"), liqs.get(sym))
+            for sym in ("BTC", "ETH", "SOL", "HYPE")
         },
         "indices": analyze_us_indices(
             data["indices"], data["futures"], data["yields"],

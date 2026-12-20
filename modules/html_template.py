@@ -2,7 +2,7 @@
 HTML Template Generator — aggiornato con:
 - Micro analisi per ogni asset
 - VIX nella sezione sentiment
-- ETF flows BTC/ETH/SOL da SoSoValue (fallback farside.co.uk)
+- ETF flows BTC/ETH/SOL/HYPE da SoSoValue (fallback farside.co.uk)
 - Dual F&G label (alternative.me + nota CMC)
 - News da fonti multiple (finance + world + geopolitics)
 """
@@ -288,9 +288,6 @@ def render_crypto(crypto_data, analyses=None):
     if analyses is None:
         analyses = {}
     prices = crypto_data.get("prices", {})
-    btc_etf = crypto_data.get("btc_etf", {})
-    eth_etf = crypto_data.get("eth_etf", {})
-    sol_etf = crypto_data.get("sol_etf", {})
     liquidations = crypto_data.get("liquidations", {})
     gd = prices.get("_global", {})
 
@@ -308,12 +305,12 @@ def render_crypto(crypto_data, analyses=None):
     </div>""" if gd else ""
 
     coins_html = '<div class="crypto-grid">'
-    for sym in ["BTC", "ETH", "SOL"]:
+    for sym in ["BTC", "ETH", "SOL", "HYPE"]:
         coin = prices.get(sym, {})
         if not coin:
             continue
         liq = liquidations.get(sym, {})
-        etf_data = btc_etf if sym == "BTC" else (eth_etf if sym == "ETH" else sol_etf)
+        etf_data = crypto_data.get(f"{sym.lower()}_etf") or {}
         direction = coin.get("direction", "neutral")
         analysis_text = analyses.get(sym, "")
 
@@ -322,7 +319,7 @@ def render_crypto(crypto_data, analyses=None):
 
         # ETF flows block
         etf_html = ""
-        if etf_data and sym in ["BTC", "ETH", "SOL"]:
+        if etf_data:
             farside = etf_data.get("farside", {})
             flow_raw = etf_data.get("total_inflow_raw", 0) or 0
             flow_dir = "positive" if flow_raw > 0 else "negative" if flow_raw < 0 else "neutral"
@@ -345,9 +342,11 @@ def render_crypto(crypto_data, analyses=None):
                     by_etf_html += f'<div class="etf-row"><span class="etf-sym">{etf_sym}</span><span class="{etf_dir}">{etf_arr} ${abs(flow_val):.1f}M</span></div>'
 
             sosovalue_map = {"BTC": "https://sosovalue.com/assets/etf/us-btc-spot", "ETH": "https://sosovalue.com/assets/etf/us-eth-spot", "SOL": "https://sosovalue.com/assets/etf/us-sol-spot"}
-            farside_map   = {"BTC": "https://farside.co.uk/bitcoin-etf-flow-all-data/", "ETH": "https://farside.co.uk/ethereum-etf-flow-all-data/", "SOL": "https://farside.co.uk/sol/"}
-            sosovalue_url = sosovalue_map.get(sym, "#")
-            farside_url   = farside_map.get(sym, "#")
+            farside_map   = {"BTC": "https://farside.co.uk/bitcoin-etf-flow-all-data/", "ETH": "https://farside.co.uk/ethereum-etf-flow-all-data/", "SOL": "https://farside.co.uk/sol/", "HYPE": "https://farside.co.uk/hyp/"}
+            links = [("farside.co.uk", farside_map[sym])]
+            if sym in sosovalue_map:   # HYPE: nessuna pagina SoSoValue/CoinGlass verificata
+                links += [("SoSoValue", sosovalue_map[sym]), ("CoinGlass ETF", "https://www.coinglass.com/bitcoin-etf")]
+            links_html = "&nbsp;|&nbsp;".join(f'<a href="{u}" target="_blank">{n}</a>' for n, u in links)
             etf_html = f"""
             <div class="etf-block">
                 <div class="etf-title">{sym} ETF — Daily Flows</div>
@@ -356,13 +355,7 @@ def render_crypto(crypto_data, analyses=None):
                 </div>
                 <div class="etf-cum">Cumulative net inflow: {cum_fmt}{nav_txt}</div>
                 {by_etf_html}
-                <div class="etf-links">
-                    <a href="{farside_url}" target="_blank">farside.co.uk</a>
-                    &nbsp;|&nbsp;
-                    <a href="{sosovalue_url}" target="_blank">SoSoValue</a>
-                    &nbsp;|&nbsp;
-                    <a href="https://www.coinglass.com/bitcoin-etf" target="_blank">CoinGlass ETF</a>
-                </div>
+                <div class="etf-links">{links_html}</div>
             </div>"""
 
         # Funding Rate + Open Interest block
@@ -373,14 +366,14 @@ def render_crypto(crypto_data, analyses=None):
         fr_note = liq.get("funding_note", "")
         oi_chg = liq.get("oi_change_fmt", "")
         oi_chg_dir = liq.get("oi_change_dir", "neutral")
-        fi_source = liq.get("source", "Binance FAPI (public)")
+        fi_source = liq.get("source", "Coinalyze")
         oi_chg_html = f' <span class="{oi_chg_dir}" style="font-size:9px">{oi_chg} 24h</span>' if oi_chg else ""
-        if fr and fr != "N/A":
+        if liq:
             fi_html = f"""
             <div class="fi-block">
                 <div class="fi-row">
                     <span class="fi-label">Funding Rate</span>
-                    <span class="{fr_dir}">{fr}</span>
+                    <span class="{fr_dir}">{fr or 'N/A'}</span>
                 </div>
                 <div class="fi-note">{fr_note}</div>
                 <div class="fi-row">
@@ -409,7 +402,7 @@ def render_crypto(crypto_data, analyses=None):
             </div>"""
         else:
             liq_url = liq.get("url", "https://www.coinglass.com/LiquidationData")
-            liq_html = f'<div class="liq-placeholder"><a href="{liq_url}" target="_blank">→ Liquidation data on CoinGlass (API key required)</a></div>'
+            liq_html = f'<div class="liq-placeholder"><a href="{liq_url}" target="_blank">Liquidations 24h: N/A → see CoinGlass</a></div>'
 
         coins_html += f"""
         <div class="crypto-card {cc(direction)}-border">
@@ -1369,7 +1362,9 @@ body{{background:var(--bg);color:var(--text);font-family:'SF Mono','Fira Code',C
 /* CRYPTO */
 .global-banner{{background:var(--bg3);border:1px solid var(--border);border-radius:7px;padding:10px 18px;display:flex;gap:24px;flex-wrap:wrap;font-size:11px;color:var(--text2);margin-bottom:18px}}
 .global-banner strong{{color:var(--text)}}
-.crypto-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:18px}}
+.crypto-grid{{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}}
+@media(max-width:1180px){{.crypto-grid{{grid-template-columns:repeat(2,minmax(0,1fr))}}}}
+@media(max-width:620px){{.crypto-grid{{grid-template-columns:1fr}}}}
 .crypto-card{{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:18px}}
 .crypto-card.positive-border{{border-top:3px solid var(--pos)}}
 .crypto-card.negative-border{{border-top:3px solid var(--neg)}}
@@ -1641,7 +1636,7 @@ body{{background:var(--bg);color:var(--text);font-family:'SF Mono','Fira Code',C
 <div class="section">
   <div class="section-header">
     <span class="section-icon">₿</span>
-    <span class="section-title">Crypto — BTC · ETH · SOL</span>
+    <span class="section-title">Crypto — BTC · ETH · SOL · HYPE</span>
     <span class="section-sub">CoinGecko · SoSoValue / farside.co.uk (ETF flows) · Coinalyze (funding/OI/liq)</span>
   </div>
   <div class="section-body">{crypto_html}</div>

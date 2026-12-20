@@ -150,7 +150,7 @@ def _yield_curve_context(spread_val):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def analyze_crypto(sym, coin_data, etf_data=None, liq_data=None):
-    """Generates textual analysis for BTC, ETH, SOL."""
+    """Generates textual analysis for BTC, ETH, SOL, HYPE."""
     if not coin_data:
         return "Data not available."
 

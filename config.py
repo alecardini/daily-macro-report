@@ -21,11 +21,6 @@ FRED_API_KEY = "YOUR_FRED_API_KEY_HERE"
 # Se non configurata: viene mostrato solo alternative.me F&G
 CMC_API_KEY = "YOUR_CMC_API_KEY_HERE"
 
-# --- COINGLASS API ---
-# Registrati gratis su https://coinglass.com/pricing → piano Free
-# Fornisce dati liquidazioni BTC/ETH/SOL e open interest
-COINGLASS_API_KEY = "YOUR_COINGLASS_API_KEY_HERE"
-
 # --- COINALYZE API (derivati crypto aggregati) ---
 # Registrati gratis su https://coinalyze.net → genera API key (free tier, 40 req/min)
 # Sostituto di CoinGlass: funding rate, open interest, liquidazioni 24h aggregati multi-exchange
@@ -49,7 +44,7 @@ GEMINI_MODEL   = "gemini-3.6-flash"   # free tier (i 3.x/2.5 -pro hanno RPD 0). 
 # → backstop quasi sempre up. Id verificati via ListModels API (09/07/2026).
 GEMINI_MODEL_FALLBACKS = ["gemini-2.5-flash", "gemini-3.1-flash-lite"]
 
-# --- SOSOVALUE API (flussi ETF spot BTC/ETH/SOL, fonte primaria; fallback farside) ---
+# --- SOSOVALUE API (flussi ETF spot BTC/ETH/SOL/HYPE, fonte primaria; fallback farside) ---
 # Chiave gratuita da https://sosovalue.com/developer/dashboard ("Apply your Key", approvazione manuale).
 # Limiti per chiave: 100 req/min, 10.000 req/mese (letti dagli header X-RateLimit-*). Senza chiave → farside.
 SOSOVALUE_API_KEY = "YOUR_SOSOVALUE_API_KEY_HERE"
@@ -89,7 +84,13 @@ CRYPTO_ASSETS = {
     "BTC": "bitcoin",      # CoinGecko ID
     "ETH": "ethereum",
     "SOL": "solana",
+    "HYPE": "hyperliquid",
 }
+
+# ETF spot USA su HYPE. L'API SoSoValue non accetta HYPE negli endpoint aggregati ma risponde
+# per singolo fondo: il totale è la somma di questi ticker → se nasce un nuovo fondo (si vede
+# su farside.co.uk/hyp/) va aggiunto qui.
+HYPE_ETF_TICKERS = ["BHYP", "THYP", "HYPG"]
 
 # Ordine = ordine delle card: S&P 500 · Nasdaq · Dow, IDENTICO alla riga dei futures sotto.
 US_INDICES = {
