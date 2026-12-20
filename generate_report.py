@@ -160,6 +160,7 @@ def main():
         "eth_etf":      crypto_raw.get("eth_etf", {}),
         "sol_etf":      crypto_raw.get("sol_etf", {}),
         "hype_etf":     crypto_raw.get("hype_etf", {}),
+        "etf_history":  crypto_raw.get("etf_history", {}),
         "liquidations": crypto_raw.get("liquidations", {}),
     }
 

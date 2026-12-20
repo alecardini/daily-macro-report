@@ -10,6 +10,8 @@ HTML Template Generator — aggiornato con:
 from datetime import datetime
 import pytz
 
+from modules.etf_chart import ETF_CHART_CSS, ETF_CHART_JS, render_etf_panel
+
 ROME_TZ = pytz.timezone("Europe/Rome")
 
 
@@ -304,6 +306,8 @@ def render_crypto(crypto_data, analyses=None):
         <span>ETH Dominance: <strong>{gd.get('eth_dominance','N/A')}</strong></span>
     </div>""" if gd else ""
 
+    etf_history = crypto_data.get("etf_history") or {}
+    etf_panels = ""
     coins_html = '<div class="crypto-grid">'
     for sym in ["BTC", "ETH", "SOL", "HYPE"]:
         coin = prices.get(sym, {})
@@ -347,14 +351,23 @@ def render_crypto(crypto_data, analyses=None):
             if sym in sosovalue_map:   # HYPE: nessuna pagina SoSoValue/CoinGlass verificata
                 links += [("SoSoValue", sosovalue_map[sym]), ("CoinGlass ETF", "https://www.coinglass.com/bitcoin-etf")]
             links_html = "&nbsp;|&nbsp;".join(f'<a href="{u}" target="_blank">{n}</a>' for n, u in links)
-            etf_html = f"""
-            <div class="etf-block">
-                <div class="etf-title">{sym} ETF — Daily Flows</div>
+            # Con lo storico disponibile il riquadro è un pulsante che apre il grafico sotto le card
+            # (i link restano fuori); role="button" perché un <button> non può contenere <div>.
+            panel = render_etf_panel(sym, etf_history.get(sym))
+            etf_panels += panel
+            hint = '<span class="etf-hint">📊 Chart</span>' if panel else ""
+            body = f"""<div class="etf-title">{hint}{sym} ETF — Daily Flows</div>
                 <div class="etf-flow-main {flow_dir}">{flow_arr} {flow_fmt}
                     <span class="etf-date">{last_date}</span>
                 </div>
                 <div class="etf-cum">Cumulative net inflow: {cum_fmt}{nav_txt}</div>
-                {by_etf_html}
+                {by_etf_html}"""
+            if panel:
+                body = (f'<div class="etf-open" role="button" tabindex="0" aria-expanded="false" '
+                        f'aria-controls="ef-{sym}" title="Show {sym} ETF flows chart">{body}</div>')
+            etf_html = f"""
+            <div class="etf-block">
+                {body}
                 <div class="etf-links">{links_html}</div>
             </div>"""
 
@@ -432,7 +445,7 @@ def render_crypto(crypto_data, analyses=None):
         </div>"""
 
     coins_html += "</div>"
-    return global_html + coins_html
+    return global_html + coins_html + etf_panels
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1377,6 +1390,7 @@ body{{background:var(--bg);color:var(--text);font-family:'SF Mono','Fira Code',C
 .crypto-sub{{font-size:10px;color:var(--text2);margin-bottom:12px}}
 .crypto-sub .sub-label{{color:var(--text3)}}
 
+{ETF_CHART_CSS}
 /* ETF FLOWS */
 .etf-block{{background:var(--bg3);border-radius:8px;padding:12px;margin-bottom:10px}}
 .etf-title{{font-size:9px;color:var(--text3);text-transform:uppercase;letter-spacing:1px;margin-bottom:7px}}
@@ -1675,5 +1689,6 @@ body{{background:var(--bg);color:var(--text);font-family:'SF Mono','Fira Code',C
   Daily Macro Report — {gen_time} &nbsp;|&nbsp;
   Bloomberg · CNBC · FT · BBC · Guardian · Al Jazeera · CoinGecko · FRED · alternative.me · farside.co.uk · CoinGlass · Forex Factory
 </div>
+<script>{ETF_CHART_JS}</script>
 </body>
 </html>"""

@@ -275,7 +275,7 @@ def _fetch_sosovalue(asset_name):
         return None
     try:
         rows = _soso_get("/etfs/summary-history",
-                         {"symbol": asset_name, "country_code": "US", "limit": 5}) or []
+                         {"symbol": asset_name, "country_code": "US", "limit": 50}) or []
         row = next((x for x in rows if _num_or_none(x.get("total_net_inflow")) is not None), None)
         if not row:
             print(f"[Crypto] SoSoValue {asset_name}: nessuna giornata chiusa → farside")
@@ -314,6 +314,9 @@ def _fetch_sosovalue(asset_name):
             "net_assets_fmt": fmt_large(nav) if nav is not None else None,
             "direction": "up" if total_m > 0 else "down" if total_m < 0 else "neutral",
             "source": f"SoSoValue — {asset_name} ETF Flows",
+            # ultimi 30 giorni chiusi ($M), per lo storico dei grafici (modules/etf_history.py)
+            "recent": {str(x["date"])[:10]: v / 1e6 for x in rows
+                       if (v := _num_or_none(x.get("total_net_inflow"))) is not None},
         }
         print(f"[Crypto] SoSoValue {asset_name}: {result['daily_total_fmt']} ({result['last_date']}, "
               f"{len(by_etf)} ETF, giornata chiusa)")
@@ -335,7 +338,7 @@ def _fetch_sosovalue_by_fund(asset_name, tickers):
         return None
     try:
         today = datetime.now().date()
-        params = {"start_date": (today - timedelta(days=12)).isoformat(), "end_date": today.isoformat()}
+        params = {"start_date": (today - timedelta(days=29)).isoformat(), "end_date": today.isoformat(), "limit": 50}
         funds = {}
         for tk in tickers:
             funds[tk] = {str(r.get("date"))[:10]: r
@@ -367,6 +370,8 @@ def _fetch_sosovalue_by_fund(asset_name, tickers):
             "net_assets_fmt": fmt_large(nav) if nav is not None else None,
             "direction": "up" if total_m > 0 else "down" if total_m < 0 else "neutral",
             "source": f"SoSoValue — {asset_name} ETF Flows",
+            "recent": {d: sum(_num_or_none(f[d]["net_inflow"]) for f in funds.values()) / 1e6
+                       for d in days},
         }
         print(f"[Crypto] SoSoValue {asset_name}: {result['daily_total_fmt']} ({result['last_date']}, "
               f"{len(funds)} ETF, giornata chiusa)")
@@ -859,6 +864,14 @@ def get_all_crypto_data():
     sol_etf = get_sol_etf_flows()
     time.sleep(2)
     hype_etf = get_hype_etf_flows()
+    etf_history = {}
+    try:
+        from modules.etf_history import update_etf_history
+        etf_history = update_etf_history({
+            sym: ((e.get("farside") or {}).get("recent"), e["url"])
+            for sym, e in (("BTC", btc_etf), ("ETH", eth_etf), ("SOL", sol_etf), ("HYPE", hype_etf))})
+    except Exception as e:
+        print(f"[ETF history] errore ({e}) → grafici non disponibili in questo run")
     liquidations = get_liquidations_and_oi()
     fear_greed = get_crypto_fear_greed()
     return {
@@ -867,6 +880,7 @@ def get_all_crypto_data():
         "eth_etf": eth_etf,
         "sol_etf": sol_etf,
         "hype_etf": hype_etf,
+        "etf_history": etf_history,
         "liquidations": liquidations,
         "fear_greed": fear_greed,
     }
